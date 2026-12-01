@@ -1,0 +1,23 @@
+[package]
+name = "neon-survivor"
+version = "1.2.0"
+edition = "2021"
+
+[dependencies]
+macroquad = { version = "=0.4.14", default-features = false, features = ["audio"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[package.metadata.android]
+package_name = "com.neonsurvivor.game"
+label = "Neon Survivor"
+version_code = 3
+fullscreen = true
+build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
+
+[package.metadata.android.activity_attributes]
+"android:screenOrientation" = "userLandscape"

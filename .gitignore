@@ -1,0 +1,4 @@
+target/
+*.apk
+*.exe
+target-desk/
