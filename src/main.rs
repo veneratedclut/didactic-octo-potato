@@ -40,6 +40,11 @@ const BOSS_COLORS: [Color; 3] = [
     Color::new(1.0, 0.6, 0.2, 1.0),
 ];
 
+// The arena is this many screens wide; the camera zooms out to show all of it.
+const ARENA_SCALE: f32 = 1.8;
+// Hard cap on live enemies, for performance on phones.
+const MAX_ENEMIES: usize = 420;
+
 // Virtual height: the shorter screen side is always 720 units.
 const VIRTUAL: f32 = 720.0;
 
@@ -132,47 +137,59 @@ impl View {
     }
 }
 
+/// Draws in world units: screen = (world - off) * s.
 struct Draw<'a> {
     v: View,
     a: &'a Assets,
+    s: f32,
+    off: Vec2,
 }
 
 impl<'a> Draw<'a> {
+    /// Screen-space drawing in virtual units (HUD, menus).
+    fn hud(v: View, a: &'a Assets) -> Self {
+        Draw { v, a, s: v.k, off: Vec2::ZERO }
+    }
+    fn p(&self, pos: Vec2) -> Vec2 {
+        (pos - self.off) * self.s
+    }
     fn sprite(&self, t: &Texture2D, pos: Vec2, size: Vec2, rot: f32, color: Color) {
-        let k = self.v.k;
+        let p = self.p(pos - size / 2.0);
         draw_texture_ex(
             t,
-            (pos.x - size.x / 2.0) * k,
-            (pos.y - size.y / 2.0) * k,
+            p.x,
+            p.y,
             color,
             DrawTextureParams {
-                dest_size: Some(size * k),
+                dest_size: Some(size * self.s),
                 rotation: rot,
                 ..Default::default()
             },
         );
     }
     fn circle(&self, pos: Vec2, r: f32, color: Color) {
-        draw_circle(pos.x * self.v.k, pos.y * self.v.k, r * self.v.k, color);
+        let p = self.p(pos);
+        draw_circle(p.x, p.y, r * self.s, color);
     }
     fn ring(&self, pos: Vec2, r: f32, thick: f32, color: Color) {
-        draw_circle_lines(pos.x * self.v.k, pos.y * self.v.k, r * self.v.k, thick * self.v.k, color);
+        let p = self.p(pos);
+        draw_circle_lines(p.x, p.y, r * self.s, thick * self.s, color);
     }
     fn rect(&self, x: f32, y: f32, w: f32, h: f32, color: Color) {
-        let k = self.v.k;
-        draw_rectangle(x * k, y * k, w * k, h * k, color);
+        let p = self.p(vec2(x, y));
+        draw_rectangle(p.x, p.y, w * self.s, h * self.s, color);
     }
     fn rect_lines(&self, x: f32, y: f32, w: f32, h: f32, thick: f32, color: Color) {
-        let k = self.v.k;
-        draw_rectangle_lines(x * k, y * k, w * k, h * k, thick * k, color);
+        let p = self.p(vec2(x, y));
+        draw_rectangle_lines(p.x, p.y, w * self.s, h * self.s, thick * self.s, color);
     }
     fn line(&self, a: Vec2, b: Vec2, thick: f32, color: Color) {
-        let k = self.v.k;
-        draw_line(a.x * k, a.y * k, b.x * k, b.y * k, thick * k, color);
+        let (a, b) = (self.p(a), self.p(b));
+        draw_line(a.x, a.y, b.x, b.y, thick * self.s, color);
     }
     fn text_width(&self, s: &str, size: f32) -> f32 {
-        let fs = (size * self.v.k).round().max(1.0) as u16;
-        measure_text(s, Some(&self.a.font), fs, 1.0).width / self.v.k
+        let fs = (size * self.s).round().max(1.0) as u16;
+        measure_text(s, Some(&self.a.font), fs, 1.0).width / self.s
     }
     /// align: 0 = left, 1 = center, 2 = right. `y` is the baseline.
     fn text(&self, s: &str, x: f32, y: f32, size: f32, color: Color, align: u8) {
@@ -182,11 +199,12 @@ impl<'a> Draw<'a> {
             2 => x - w,
             _ => x,
         };
-        let fs = (size * self.v.k).round().max(1.0) as u16;
+        let fs = (size * self.s).round().max(1.0) as u16;
+        let p = self.p(vec2(x, y));
         draw_text_ex(
             s,
-            x * self.v.k,
-            y * self.v.k,
+            p.x,
+            p.y,
             TextParams {
                 font: Some(&self.a.font),
                 font_size: fs,
@@ -306,14 +324,14 @@ struct Boss {
 const BOSS_ID: u32 = u32::MAX;
 
 impl Boss {
-    fn new(n: u32, v: View) -> Self {
+    fn new(n: u32, pos: Vec2) -> Self {
         let kind = (n % 3) as usize;
         let nf = n as f32;
         let max_hp = 70.0 + 70.0 * nf + 30.0 * nf * nf;
         Boss {
             kind,
             n,
-            pos: vec2(v.w / 2.0, -120.0),
+            pos,
             vel: Vec2::ZERO,
             hp: max_hp,
             max_hp,
@@ -367,7 +385,7 @@ struct Run {
     phase: Phase,
     phase_t: f32,
     spawn_acc: f32,
-    swarm_done: bool,
+    swarms: u32,
     bosses: u32,
 
     enemies: Vec<Enemy>,
@@ -380,13 +398,20 @@ struct Run {
     shake: f32,
     next_id: u32,
     events: Vec<Sfx>,
+
+    arena: Vec2,
+    base: Vec2,
+    cam: Vec2,
+    zoom: f32,
 }
 
 impl Run {
     fn new(ship: usize, v: View) -> Self {
+        let base = vec2(v.w, v.h);
+        let arena = base * ARENA_SCALE;
         let mut r = Run {
             ship,
-            pos: vec2(v.w / 2.0, v.h / 2.0),
+            pos: arena / 2.0,
             aim: vec2(0.0, -1.0),
             hp: 5,
             max_hp: 5,
@@ -409,7 +434,7 @@ impl Run {
             phase: Phase::Wave,
             phase_t: 0.0,
             spawn_acc: 0.0,
-            swarm_done: false,
+            swarms: 0,
             bosses: 0,
             enemies: vec![],
             shots: vec![],
@@ -421,19 +446,70 @@ impl Run {
             shake: 0.0,
             next_id: 1,
             events: vec![],
+            arena,
+            base,
+            cam: arena / 2.0,
+            zoom: 1.0,
         };
-        r.start_wave(v);
+        r.start_wave();
         r
+    }
+
+    fn view_size(&self) -> Vec2 {
+        self.base / self.zoom
+    }
+
+    fn view_tl(&self) -> Vec2 {
+        self.cam - self.view_size() / 2.0
+    }
+
+    fn in_view(&self, p: Vec2, margin: f32) -> bool {
+        let tl = self.view_tl() - Vec2::splat(margin);
+        let br = self.view_tl() + self.view_size() + Vec2::splat(margin);
+        p.x > tl.x && p.x < br.x && p.y > tl.y && p.y < br.y
+    }
+
+    /// The arena as a View, for bounds checks in world units.
+    fn arena_view(&self) -> View {
+        View { k: 1.0, w: self.arena.x, h: self.arena.y }
+    }
+
+    fn min_zoom(&self) -> f32 {
+        (self.base.x / self.arena.x).max(self.base.y / self.arena.y).min(1.0)
+    }
+
+    /// Zoom out smoothly when the screen gets crowded, back in when it clears.
+    fn update_camera(&mut self, dt: f32) {
+        let crowd = self.enemies.len() as f32 + self.hostile.len() as f32 * 0.25;
+        let t = ((crowd - 25.0) / 110.0).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        let zmin = self.min_zoom();
+        let mut target = 1.0 - (1.0 - zmin) * t;
+        if self.boss.is_some() || self.phase == Phase::Warning {
+            target = target.min(1.0 - (1.0 - zmin) * 0.6);
+        }
+        // Zooming out reacts faster than zooming back in.
+        let rate = if target < self.zoom { 0.9 } else { 0.4 };
+        self.zoom += (target - self.zoom) * (1.0 - (-dt * rate).exp());
+        self.zoom = self.zoom.clamp(zmin, 1.0);
+        let half = self.view_size() / 2.0;
+        let want = self.pos;
+        let follow = 1.0 - (-dt * 6.0).exp();
+        self.cam += (want - self.cam) * follow;
+        for i in 0..2 {
+            let (lo, hi) = (half[i], self.arena[i] - half[i]);
+            self.cam[i] = if lo > hi { self.arena[i] / 2.0 } else { self.cam[i].clamp(lo, hi) };
+        }
     }
 
     fn banner(&mut self, title: &str, sub: &str, color: Color, dur: f32) {
         self.banner = Some(Banner { title: title.into(), sub: sub.into(), color, t: 0.0, dur });
     }
 
-    fn start_wave(&mut self, v: View) {
+    fn start_wave(&mut self) {
         self.phase = Phase::Wave;
         self.phase_t = 0.0;
-        self.swarm_done = false;
+        self.swarms = 0;
         let sub = match self.wave {
             1 => "продержись до босса".to_string(),
             2 => "новые враги: быстрые перехватчики".to_string(),
@@ -443,12 +519,14 @@ impl Run {
         let title = format!("ВОЛНА {}", self.wave);
         self.banner(&title, &sub, SHIP_COLORS[self.ship], 2.6);
         // Every wave opens with a ring closing in on the player.
-        let count = 8 + self.wave as usize * 2;
-        let radius = v.w.max(v.h) * 0.62;
+        let count = 18 + self.wave as usize * 5;
+        let vs = self.view_size();
+        let radius = vs.x.max(vs.y) * 0.6;
         for i in 0..count {
             let a = i as f32 / count as f32 * TAU;
             let p = self.pos + vec2(a.cos(), a.sin()) * radius;
-            self.spawn_enemy(0, p);
+            let k = if i % 3 == 2 { self.random_kind() } else { 0 };
+            self.spawn_enemy(k, p);
         }
     }
 
@@ -457,6 +535,9 @@ impl Run {
     }
 
     fn spawn_enemy(&mut self, kind: usize, pos: Vec2) {
+        if self.enemies.len() >= MAX_ENEMIES {
+            return;
+        }
         let (hp, r, speed) = match kind {
             0 => (2.0, 22.0, 85.0),
             1 => (1.0, 20.0, 150.0),
@@ -477,53 +558,61 @@ impl Run {
         self.next_id += 1;
     }
 
-    fn edge_point(v: View) -> Vec2 {
+    /// A point just outside the visible area.
+    fn edge_point(&self) -> Vec2 {
         let m = 50.0;
-        match gen_range(0, 4) {
-            0 => vec2(gen_range(-m, v.w + m), -m),
-            1 => vec2(gen_range(-m, v.w + m), v.h + m),
-            2 => vec2(-m, gen_range(-m, v.h + m)),
-            _ => vec2(v.w + m, gen_range(-m, v.h + m)),
+        let tl = self.view_tl();
+        let (w, h) = (self.view_size().x, self.view_size().y);
+        tl + match gen_range(0, 4) {
+            0 => vec2(gen_range(-m, w + m), -m),
+            1 => vec2(gen_range(-m, w + m), h + m),
+            2 => vec2(-m, gen_range(-m, h + m)),
+            _ => vec2(w + m, gen_range(-m, h + m)),
         }
     }
 
     fn random_kind(&self) -> usize {
         let roll = gen_range(0.0, 1.0);
-        if self.wave >= 3 && roll < 0.15 {
+        if self.wave >= 2 && roll < 0.08 + 0.04 * self.wave.min(5) as f32 {
             2
-        } else if self.wave >= 2 && roll < 0.42 {
+        } else if roll < 0.3 + 0.05 * self.wave.min(4) as f32 {
             1
         } else {
             0
         }
     }
 
-    fn update_director(&mut self, dt: f32, v: View) {
+    fn update_director(&mut self, dt: f32) {
         self.phase_t += dt;
         match self.phase {
             Phase::Wave => {
                 // Density grows inside a wave and from wave to wave.
-                let base = 0.9 + 0.45 * (self.wave as f32 - 1.0);
-                let ramp = 0.6 + 0.8 * (self.phase_t / WAVE_TIME);
+                let base = 3.0 + 1.6 * (self.wave as f32 - 1.0);
+                let ramp = 0.7 + 1.0 * (self.phase_t / WAVE_TIME);
                 self.spawn_acc += base * ramp * dt;
                 while self.spawn_acc >= 1.0 {
                     self.spawn_acc -= 1.0;
                     let k = self.random_kind();
-                    self.spawn_enemy(k, Self::edge_point(v));
+                    let p = self.edge_point();
+                    self.spawn_enemy(k, p);
                 }
-                // Mid-wave a swarm sweeps in from one side.
-                if !self.swarm_done && self.phase_t > WAVE_TIME * 0.5 {
-                    self.swarm_done = true;
-                    let n = 6 + self.wave as usize * 2;
+                // Swarms sweep in from one side at a third and two thirds of the wave.
+                const SWARMS: [f32; 2] = [0.33, 0.66];
+                if (self.swarms as usize) < SWARMS.len() && self.phase_t > WAVE_TIME * SWARMS[self.swarms as usize] {
+                    self.swarms += 1;
+                    let n = 16 + self.wave as usize * 6;
                     let side = gen_range(0, 4);
-                    let kind = if self.wave >= 2 { 1 } else { 0 };
+                    let kind = 1;
+                    let tl = self.view_tl();
+                    let (w, h) = (self.view_size().x, self.view_size().y);
                     for i in 0..n {
                         let t = (i as f32 + 0.5) / n as f32;
-                        let p = match side {
-                            0 => vec2(v.w * t, -40.0 - (i % 2) as f32 * 40.0),
-                            1 => vec2(v.w * t, v.h + 40.0 + (i % 2) as f32 * 40.0),
-                            2 => vec2(-40.0 - (i % 2) as f32 * 40.0, v.h * t),
-                            _ => vec2(v.w + 40.0 + (i % 2) as f32 * 40.0, v.h * t),
+                        let row = (i % 3) as f32 * 45.0;
+                        let p = tl + match side {
+                            0 => vec2(w * t, -40.0 - row),
+                            1 => vec2(w * t, h + 40.0 + row),
+                            2 => vec2(-40.0 - row, h * t),
+                            _ => vec2(w + 40.0 + row, h * t),
                         };
                         self.spawn_enemy(kind, p);
                     }
@@ -541,7 +630,8 @@ impl Run {
                 if self.phase_t >= WARNING_TIME {
                     self.phase = Phase::Boss;
                     self.phase_t = 0.0;
-                    let b = Boss::new(self.bosses, v);
+                    let pos = vec2(self.cam.x, self.view_tl().y - 120.0);
+                    let b = Boss::new(self.bosses, pos);
                     let hint = BOSS_HINTS[b.kind];
                     let name = BOSS_NAMES[b.kind];
                     self.banner(name, hint, BOSS_COLORS[b.kind], 2.4);
@@ -551,18 +641,19 @@ impl Run {
             }
             Phase::Boss => {
                 // A light trickle keeps the stars flowing during the fight.
-                let rate = 0.25 + 0.1 * self.wave as f32;
+                let rate = 1.0 + 0.5 * self.wave as f32;
                 self.spawn_acc += rate * dt;
                 while self.spawn_acc >= 1.0 {
                     self.spawn_acc -= 1.0;
                     let k = self.random_kind();
-                    self.spawn_enemy(k, Self::edge_point(v));
+                    let p = self.edge_point();
+                    self.spawn_enemy(k, p);
                 }
             }
             Phase::Clear => {
                 if self.phase_t >= CLEAR_TIME {
                     self.wave += 1;
-                    self.start_wave(v);
+                    self.start_wave();
                 }
             }
         }
@@ -615,7 +706,8 @@ impl Run {
         let tier = b.tier() as f32;
 
         if b.entering {
-            let target = vec2(v.w / 2.0, v.h * 0.22);
+            let m = b.r + 10.0;
+            let target = vec2(self.cam.x, self.view_tl().y + self.view_size().y * 0.25).clamp(vec2(m, m), vec2(v.w - m, v.h - m));
             let d = target - b.pos;
             if d.length() < 4.0 {
                 b.entering = false;
@@ -755,7 +847,7 @@ impl Run {
         // Keep hovering bosses clear of the HUD at the top.
         if !(b.kind == 1 && b.state == 2) {
             let m = b.r + 10.0;
-            b.pos = b.pos.clamp(vec2(m, 150.0), vec2(v.w - m, v.h - m));
+            b.pos = b.pos.clamp(vec2(m, m), vec2(v.w - m, v.h - m));
         }
     }
 
@@ -795,16 +887,21 @@ impl Run {
             }
         }
 
-        // Movement: keyboard, or fly towards the pointer.
+        // Movement: keyboard, or fly towards the pointer (given in screen units).
+        self.base = vec2(v.w, v.h);
         if keys != Vec2::ZERO {
             self.pos += keys.normalize() * self.speed * dt;
         } else if let Some(t) = target {
+            let t = self.view_tl() + t / self.zoom;
             let d = t - self.pos;
             self.pos += d.clamp_length_max(self.speed * dt);
         }
+        // From here on, bounds are the arena's.
+        let v = self.arena_view();
         self.pos = self.pos.clamp(vec2(20.0, 20.0), vec2(v.w - 20.0, v.h - 20.0));
+        self.update_camera(dt);
 
-        self.update_director(dt, v);
+        self.update_director(dt);
 
         // Enemies chase and ram.
         let player = self.pos;
@@ -836,12 +933,12 @@ impl Run {
         let mut nearest: Option<(f32, Vec2)> = None;
         for e in &self.enemies {
             let d = e.pos.distance_squared(player);
-            if e.pos.x > -10.0 && e.pos.x < v.w + 10.0 && e.pos.y > -10.0 && e.pos.y < v.h + 10.0 && nearest.map_or(true, |n| d < n.0) {
+            if self.in_view(e.pos, 10.0) && nearest.map_or(true, |n| d < n.0) {
                 nearest = Some((d, e.pos));
             }
         }
         if let Some(b) = &self.boss {
-            if !b.entering || b.pos.y > 0.0 {
+            if self.in_view(b.pos, 0.0) {
                 let d = b.pos.distance_squared(player) * 0.6;
                 if nearest.map_or(true, |n| d < n.0) {
                     nearest = Some((d, b.pos));
@@ -967,7 +1064,7 @@ impl Run {
             while self.xp >= self.xp_need {
                 self.xp -= self.xp_need;
                 self.level += 1;
-                self.xp_need = 4 + self.level * 3;
+                self.xp_need = 5 + self.level * 5;
                 self.pending_levels += 1;
             }
         }
@@ -1008,33 +1105,29 @@ impl Run {
 
 fn draw_background(d: &Draw, scroll: f32) {
     let size = 256.0;
-    let k = d.v.k;
-    let oy = scroll % size;
-    let cols = (d.v.w / size).ceil() as i32 + 1;
-    let rows = (d.v.h / size).ceil() as i32 + 2;
-    for y in -1..rows {
-        for x in 0..cols {
-            draw_texture_ex(
-                &d.a.bg,
-                x as f32 * size * k,
-                (y as f32 * size + oy) * k,
-                WHITE,
-                DrawTextureParams { dest_size: Some(vec2(size, size) * k), ..Default::default() },
-            );
+    let vis = vec2(screen_width(), screen_height()) / d.s;
+    let x0 = (d.off.x / size).floor() * size;
+    let y0 = ((d.off.y - scroll) / size).floor() * size + scroll;
+    let mut y = y0;
+    while y < d.off.y + vis.y {
+        let mut x = x0;
+        while x < d.off.x + vis.x {
+            d.sprite(&d.a.bg, vec2(x, y) + Vec2::splat(size / 2.0), Vec2::splat(size + 0.5), 0.0, WHITE);
+            x += size;
         }
+        y += size;
     }
 }
 
-fn draw_run(d: &Draw, r: &Run, t: f32) {
-    let a = d.a;
+fn draw_run(v: View, a: &Assets, r: &Run, t: f32) {
     let shake = if r.shake > 0.0 { vec2(gen_range(-1.0, 1.0), gen_range(-1.0, 1.0)) * r.shake * 14.0 } else { Vec2::ZERO };
-    // Shift everything for screen shake by drawing into an offset camera.
-    let k = d.v.k;
-    let mut cam = Camera2D::from_display_rect(Rect::new(-shake.x * k, -shake.y * k, screen_width(), screen_height()));
-    cam.zoom.y = -cam.zoom.y;
-    set_camera(&cam);
+    let d = &Draw { v, a, s: v.k * r.zoom, off: r.view_tl() + shake };
 
     draw_background(d, t * 20.0);
+    // Arena edge.
+    let sc = SHIP_COLORS[r.ship];
+    d.rect_lines(0.0, 0.0, r.arena.x, r.arena.y, 6.0, with_alpha(sc, 0.15));
+    d.rect_lines(0.0, 0.0, r.arena.x, r.arena.y, 2.0, with_alpha(sc, 0.5));
 
     for s in &r.stars {
         let pulse = 1.0 + (s.spin * 2.0).sin() * 0.08;
@@ -1072,7 +1165,6 @@ fn draw_run(d: &Draw, r: &Run, t: f32) {
         d.sprite(tex, b.pos, vec2(size, h), rot, tint);
     }
 
-    let sc = SHIP_COLORS[r.ship];
     for s in &r.shots {
         let rot = s.vel.y.atan2(s.vel.x) + PI / 2.0;
         d.sprite(&a.laser, s.pos, vec2(7.0, 30.0), rot, sc);
@@ -1099,8 +1191,6 @@ fn draw_run(d: &Draw, r: &Run, t: f32) {
         let f = p.life / p.max;
         d.circle(p.pos, p.size * f, with_alpha(p.color, f));
     }
-
-    set_default_camera();
 }
 
 fn draw_hud(d: &Draw, r: &Run, best: u64, t: f32) {
@@ -1548,6 +1638,8 @@ async fn main() {
     };
     // Debug hook for screenshots: NEON_DEBUG_BOSS=<n> starts a run right before boss n.
     let debug_boss: Option<u32> = std::env::var("NEON_DEBUG_BOSS").ok().and_then(|s| s.parse().ok());
+    // NEON_DEBUG_WAVE=<n> starts a run in the middle of wave n.
+    let debug_wave: Option<u32> = std::env::var("NEON_DEBUG_WAVE").ok().and_then(|s| s.parse().ok());
 
     loop {
         let dt = get_frame_time();
@@ -1564,6 +1656,13 @@ async fn main() {
                     r.wave = n + 1;
                     r.phase_t = WAVE_TIME - 1.0;
                     r.invuln = 1e9;
+                } else if let Some(n) = debug_wave {
+                    app.start(v);
+                    let r = app.run.as_mut().unwrap();
+                    r.wave = n;
+                    r.bosses = n - 1;
+                    r.phase_t = WAVE_TIME * 0.3;
+                    r.invuln = 1e9;
                 } else {
                     app.update_lobby(v);
                 }
@@ -1573,12 +1672,12 @@ async fn main() {
             Screen::Over => app.update_over(v, dt),
         }
 
-        let d = Draw { v, a: &app.a };
+        let d = Draw::hud(v, &app.a);
         match app.screen {
             Screen::Lobby => app.draw_lobby(&d),
             _ => {
                 let r = app.run.as_ref().unwrap();
-                draw_run(&d, r, app.t);
+                draw_run(v, &app.a, r, app.t);
                 draw_hud(&d, r, app.best, app.t);
                 if app.screen == Screen::LevelUp {
                     app.draw_levelup(&d);
